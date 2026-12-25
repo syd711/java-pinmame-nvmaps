@@ -254,6 +254,115 @@ public class NVRamMapParser implements NVRamParser {
     }
   }
 
+  //------------ Reset of the highscores
+
+  /**
+   * Whether {@link #resetScores(String, byte[], byte[])} can be used for the given ROM. This is the case if all
+   * highscores are covered by checksums that do not cover any audits or adjustments.
+   */
+  public boolean supportsScoreReset(String rom) {
+    try {
+      NVRamMap map = mapPathForRom(rom) != null ? getMap(rom) : null;
+      return map != null && !getScoreChecksums(map).isEmpty();
+    }
+    catch (IOException e) {
+      LOG.error("Cannot check score reset support of {}: {}", rom, e.getMessage());
+      return false;
+    }
+  }
+
+  /**
+   * Resets the highscores (including the buy-in scores), but keeps everything else, e.g. the adjustments and audits.
+   * The checksum protected blocks that contain the highscores are copied from the template.
+   *
+   * @param rom      the name of the ROM
+   * @param current  the content of the .nv file to reset, not modified
+   * @param template the content of a .nv file of the same ROM with the default scores
+   * @return the content of the .nv file with the scores of the template
+   * @throws IOException if the ROM is not supported or one of the files does not match the map
+   */
+  public byte[] resetScores(String rom, byte[] current, byte[] template) throws IOException {
+    NVRamMap map = mapPathForRom(rom) != null ? getMap(rom) : null;
+    List<ChecksumMapping> checksums = map != null ? getScoreChecksums(map) : Collections.emptyList();
+    if (checksums.isEmpty()) {
+      throw new IOException("Resetting only the scores is not supported for ROM " + rom);
+    }
+    if (current.length != template.length) {
+      throw new IOException("The NVRAM of " + rom + " has " + current.length + " bytes, but the template has " + template.length);
+    }
+
+    SparseMemory currentMemory = getMemory(map, current);
+    SparseMemory templateMemory = getMemory(map, template);
+    for (ChecksumMapping checksum : checksums) {
+      checkScoreBlock(rom, "NVRAM", checksum, currentMemory);
+      checkScoreBlock(rom, "template", checksum, templateMemory);
+    }
+
+    int baseAddress = nvramBaseAddress(map);
+    byte[] result = current.clone();
+    for (ChecksumMapping checksum : checksums) {
+      for (int address : getBlockAddresses(checksum)) {
+        result[address - baseAddress] = template[address - baseAddress];
+      }
+    }
+    return result;
+  }
+
+  private void checkScoreBlock(String rom, String name, ChecksumMapping checksum, SparseMemory memory) throws IOException {
+    for (int address : getBlockAddresses(checksum)) {
+      if (memory.getByte(address) == null) {
+        throw new IOException(String.format("The %s of %s is too small, address 0x%X is missing", name, rom, address));
+      }
+    }
+    if (!checksum.isValid(memory)) {
+      throw new IOException(String.format("The %s of %s has an invalid score checksum at 0x%X", name, rom, checksum.getChecksum()));
+    }
+  }
+
+  /**
+   * @return the checksums that cover the highscores, empty if the highscores can't be replaced independently
+   */
+  private List<ChecksumMapping> getScoreChecksums(NVRamMap map) {
+    if (SpikeAuditMemory.isSpikeMap(map) || map.getHighScores() == null) {
+      return Collections.emptyList();
+    }
+
+    Set<Integer> scoreAddresses = new HashSet<>();
+    for (NVRamScoreMapping score : map.getHighScores()) {
+      scoreAddresses.addAll(score.offsets());
+    }
+
+    List<ChecksumMapping> checksums = new ArrayList<>();
+    Set<Integer> blockAddresses = new HashSet<>();
+    for (ChecksumMapping checksum : map.getChecksumEntries()) {
+      if (!Collections.disjoint(scoreAddresses, checksum.coverage())) {
+        checksums.add(checksum);
+        blockAddresses.addAll(getBlockAddresses(checksum));
+      }
+    }
+
+    boolean allScoresCovered = blockAddresses.containsAll(scoreAddresses);
+    boolean settingsAffected = containsAny(blockAddresses, map.getAdjustments()) || containsAny(blockAddresses, map.getAudits());
+    return allScoresCovered && !settingsAffected ? checksums : Collections.emptyList();
+  }
+
+  private static List<Integer> getBlockAddresses(ChecksumMapping checksum) {
+    List<Integer> addresses = new ArrayList<>(checksum.coverage());
+    addresses.addAll(checksum.offsets());
+    return addresses;
+  }
+
+  private static boolean containsAny(Set<Integer> addresses, Map<String, NVRamMappings> groups) {
+    if (groups == null) {
+      return false;
+    }
+    return groups.values().stream()
+        .flatMap(group -> group.mappings().stream())
+        // DIP switches are numbered, their offsets are not memory addresses
+        .filter(mapping -> mapping != null && !"dipsw".equals(mapping.getEncoding()))
+        .anyMatch(mapping -> !Collections.disjoint(addresses, mapping.offsets()));
+  }
+
   //----------------------------------------------------
 
   private static final Pattern patternIndex = Pattern.compile("[# ]\\d+");
